@@ -164,6 +164,46 @@ if ($env:firmware_type) {
 }
 Dump 'Firmware type' $firmware
 
+# SMBIOS sanity check: real OEM strings have vowels, spaces, "Inc"/"Ltd"/"Corp" etc.
+# Scrambled strings (random alphanumerics 30+ chars, no spaces, few vowels) show up when
+# HWID-spoofing / "privacy" tools rewrite SMBIOS. EAC rejects obviously spoofed systems.
+$smbiosFlags = @()
+$smbiosFields = @{
+    'Manufacturer' = $cs.Manufacturer
+    'BIOS vendor'  = $bios.Manufacturer
+    'Baseboard mfr'= $bb.Manufacturer
+}
+foreach ($k in $smbiosFields.Keys) {
+    $v = $smbiosFields[$k]
+    if ([string]::IsNullOrWhiteSpace($v)) { continue }
+    $trimmed = $v.Trim()
+    # Skip obviously-blank OEM placeholders - those get their own row below
+    if ($trimmed -match '(?i)^(To be filled|Default|System manufacturer|O\.E\.M\.)') { continue }
+    $isLong        = $trimmed.Length -ge 24
+    $hasNoSpace    = -not ($trimmed -match '\s')
+    $letters       = ($trimmed -replace '[^A-Za-z]','')
+    $vowels        = ($letters -replace '[^AEIOUaeiou]','').Length
+    $vowelRatio    = if ($letters.Length -gt 0) { [double]$vowels / [double]$letters.Length } else { 1.0 }
+    $noLowercase   = -not ($trimmed -cmatch '[a-z]')
+    # Scrambled: >=24 chars, no spaces, <15% vowels, and all-caps alphanumeric
+    if ($isLong -and $hasNoSpace -and ($vowelRatio -lt 0.15) -and $noLowercase) {
+        $smbiosFlags += "$k='$trimmed'"
+    }
+}
+if ($smbiosFlags.Count -gt 0) {
+    Row 'E-0522' 'SMBIOS identity strings look normal' 'WARN' ("Possible HWID/SMBIOS spoofing. EAC validates SMBIOS consistency. Remove any 'privacy' / 'anti-spy' / HWID-changer tools. Flagged: " + ($smbiosFlags -join ' | '))
+}
+# OEM-placeholder strings (whitebox / unconfigured ODM board) — not a bug, just noise in reports.
+$placeholder = @()
+foreach ($k in $smbiosFields.Keys) {
+    if ($smbiosFields[$k] -match '(?i)^(To be filled|Default|System manufacturer)') {
+        $placeholder += "$k='$($smbiosFields[$k])'"
+    }
+}
+if ($placeholder.Count -gt 0) {
+    Row '' 'SMBIOS OEM placeholders present' 'INFO' ("Whitebox/ODM board left default strings in firmware: " + ($placeholder -join ' | '))
+}
+
 # ---------------------------------------------------------------------------
 # Section 2 - E-0511: Secure Boot verification
 # ---------------------------------------------------------------------------
@@ -188,9 +228,56 @@ if ($null -ne $sbCmd) {
 }
 
 # SetupMode (1 means Setup Mode active = Secure Boot *cannot* be enforced)
+# Three sources tried, most authoritative first:
+#   1. Get-SecureBootUEFI -Name SetupMode (the real UEFI variable)
+#   2. Registry at HKLM\...\SecureBoot\State (only populated on some systems)
+#   3. Infer from Confirm-SecureBootUEFI: if Secure Boot is in force, Setup Mode MUST be 0
 $setupMode = $null
-try { $setupMode = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -ErrorAction Stop).SetupMode } catch {}
-Row 'E-0511' 'Not in Setup Mode (SetupMode=0)' $(if ($setupMode -eq 0) {'PASS'} elseif ($setupMode -eq 1) {'FAIL'} else {'WARN'}) "value=$setupMode"
+$setupModeSrc = ''
+try {
+    $sm = Get-SecureBootUEFI -Name SetupMode -ErrorAction Stop
+    # NOTE: do NOT write `if ($sm.Bytes)` — PowerShell unwraps a 1-element array in boolean
+    # context, so Bytes=@(0) tests as $false and the whole branch was being skipped on every
+    # healthy machine (SetupMode=0 is the normal, good value).
+    if ($null -ne $sm -and $null -ne $sm.Bytes -and ([byte[]]$sm.Bytes).Length -ge 1) {
+        $setupMode = [int]([byte[]]$sm.Bytes)[0]
+        $setupModeSrc = 'UEFI var'
+    }
+} catch {}
+if ($null -eq $setupMode) {
+    try {
+        $rv = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -ErrorAction Stop).SetupMode
+        if ($null -ne $rv) { $setupMode = [int]$rv; $setupModeSrc = 'registry' }
+    } catch {}
+}
+if ($null -eq $setupMode -and $sbCmd -eq $true) {
+    # Confirm-SecureBootUEFI returning True is only possible when SetupMode=0 and SB is enforced.
+    $setupMode = 0; $setupModeSrc = 'inferred from Confirm-SecureBootUEFI=True'
+}
+# Final fallback: if PK is populated, firmware is in User Mode (SetupMode=0 by definition).
+# Setup Mode means PK is empty/absent. We rely on the PK Get-SecureBootUEFI call below.
+if ($null -eq $setupMode) {
+    try {
+        $pkVar = Get-SecureBootUEFI -Name PK -ErrorAction Stop
+        if ($null -ne $pkVar -and $null -ne $pkVar.Bytes -and ([byte[]]$pkVar.Bytes).Length -gt 0) {
+            $setupMode = 0; $setupModeSrc = 'inferred from PK present'
+        }
+    } catch {}
+}
+$smDetail = if ($setupModeSrc) { "value=$setupMode source=$setupModeSrc" } else { "value=$setupMode (unavailable; run from an elevated PowerShell)" }
+Row 'E-0511' 'Not in Setup Mode (SetupMode=0)' $(if ($setupMode -eq 0) {'PASS'} elseif ($setupMode -eq 1) {'FAIL'} else {'WARN'}) $smDetail
+
+# Boot disk partition style: UEFI + Secure Boot requires the Windows boot disk to be GPT.
+# MBR system disk == Legacy/CSM boot, Secure Boot cannot be in effect regardless of registry.
+try {
+    $sysDrive = $env:SystemDrive.TrimEnd(':')   # 'C'
+    $part = Get-Partition -DriveLetter $sysDrive -ErrorAction Stop | Select-Object -First 1
+    $disk = Get-Disk -Number $part.DiskNumber -ErrorAction Stop
+    $ps   = $disk.PartitionStyle
+    Row 'E-0511' 'System disk uses GPT (required for Secure Boot)' $(if ($ps -eq 'GPT') {'PASS'} elseif ($ps -eq 'MBR') {'FAIL'} else {'WARN'}) "disk=$($disk.Number) style=$ps"
+} catch {
+    Row 'E-0511' 'System disk uses GPT (required for Secure Boot)' 'WARN' "could not probe: $($_.Exception.Message)"
+}
 
 # PK / KEK / db presence
 foreach ($var in @('PK','KEK','db','dbx')) {
@@ -392,21 +479,68 @@ Say 'root (Intel PTT / Infineon / Nuvoton / STMicro / AMD fTPM / etc.). Chain is
 Say 'endpoint with CRL/OCSP. Fails: blocked outbound HTTPS, stale EOS root list, VM vTPM, expired cert.'
 
 # EK info
+# IMPORTANT: Modern Intel PTT (ME 15+), AMD fTPM, and many discrete chips return their EK cert
+# in $ek.AdditionalCertificates, NOT $ek.ManufacturerCertificates. The old check flagged 100% of
+# newer hardware as "EkCert missing" when the cert was actually present. We now check both.
 $ek = $null
 try { $ek = Get-TpmEndorsementKeyInfo -ErrorAction Stop } catch {}
 if ($ek) {
     Row 'E-0522' 'EK readable via Get-TpmEndorsementKeyInfo' 'PASS' ''
     Dump 'EK IsPresent'        $ek.IsPresent
-    Dump 'EK PublicKeyHash'    ($ek.PublicKeyHash -join '')
-    Dump 'EK ManufacturerCerts count' $ek.ManufacturerCertificates.Count
-    foreach ($c in $ek.ManufacturerCertificates) {
-        Dump 'ManufacturerCert' ("Subject={0} ; Issuer={1} ; NotBefore={2} ; NotAfter={3} ; Thumb={4}" -f $c.Subject, $c.Issuer, $c.NotBefore, $c.NotAfter, $c.Thumbprint)
-        if ($c.NotAfter -lt (Get-Date)) { Row 'E-0522' 'Manufacturer cert still valid' 'FAIL' "expired=$($c.NotAfter)" }
+    $pkHashHex = ''
+    if ($ek.PublicKeyHash) { $pkHashHex = ($ek.PublicKeyHash | ForEach-Object { $_.ToString('x2') }) -join '' }
+    Dump 'EK PublicKeyHash (SHA-256 hex)' $pkHashHex
+
+    $mfrCerts = @(); if ($ek.ManufacturerCertificates) { $mfrCerts = @($ek.ManufacturerCertificates) }
+    $addCerts = @(); if ($ek.AdditionalCertificates)   { $addCerts = @($ek.AdditionalCertificates) }
+    Dump 'EK ManufacturerCerts count' $mfrCerts.Count
+    Dump 'EK AdditionalCerts   count' $addCerts.Count
+
+    # Dump every cert we can see so a central allowlist can be assembled from many reports.
+    # Includes Subject/Issuer/Serial/Thumbprint/key info. These never contain user-identifying
+    # info - they identify the TPM chip or OEM, so it is safe to paste in a bug report.
+    $allEkCerts = @()
+    foreach ($c in $mfrCerts) { $allEkCerts += [pscustomobject]@{ Bucket='Manufacturer'; Cert=$c } }
+    foreach ($c in $addCerts) { $allEkCerts += [pscustomobject]@{ Bucket='Additional';   Cert=$c } }
+    $i = 0
+    foreach ($row in $allEkCerts) {
+        $c = $row.Cert; $i++
+        $keyAlg = $null; $keyBits = $null
+        try {
+            $pk = $c.PublicKey
+            if ($pk -and $pk.Oid) { $keyAlg = $pk.Oid.FriendlyName }
+            if ($pk -and $pk.Key) { $keyBits = $pk.Key.KeySize }
+        } catch {}
+        Dump ("EkCert[{0}] bucket" -f $i) $row.Bucket
+        Dump ("EkCert[{0}] Subject" -f $i) $c.Subject
+        Dump ("EkCert[{0}] Issuer" -f $i) $c.Issuer
+        Dump ("EkCert[{0}] Serial" -f $i) $c.SerialNumber
+        Dump ("EkCert[{0}] Thumbprint" -f $i) $c.Thumbprint
+        Dump ("EkCert[{0}] NotBefore" -f $i) $c.NotBefore
+        Dump ("EkCert[{0}] NotAfter" -f $i) $c.NotAfter
+        Dump ("EkCert[{0}] KeyAlg/Bits" -f $i) ("{0} / {1}" -f $keyAlg, $keyBits)
+        if ($c.NotAfter -lt (Get-Date)) {
+            Row 'E-0522' ("EkCert[{0}] still valid" -f $i) 'FAIL' "expired=$($c.NotAfter)"
+        }
+        if ($c.NotBefore -gt (Get-Date)) {
+            Row 'E-0522' ("EkCert[{0}] NotBefore in the past" -f $i) 'WARN' "notBefore=$($c.NotBefore) (clock wrong?)"
+        }
     }
-    if ($ek.ManufacturerCertificates.Count -eq 0) {
-        Row 'E-0522' 'TPM has at least one EK manufacturer cert' 'FAIL' 'Get-TpmEndorsementKeyInfo returned 0 - E-0523 territory (EkCert missing)'
+
+    # Decision tree:
+    #   mfr >= 1                     -> PASS, legacy path EAC server builds chain from mfr bucket
+    #   mfr = 0 AND additional >= 1  -> INFO, cert is present but in the newer bucket. EAC should
+    #                                   still build a chain from it; note it so we can confirm
+    #                                   whether failing users here cluster by issuer/manufacturer.
+    #   mfr = 0 AND additional = 0   -> FAIL, no EK cert anywhere -> genuine E-0523 territory
+    if ($mfrCerts.Count -ge 1) {
+        Row 'E-0522' 'TPM has at least one EK cert (any bucket)' 'PASS' "ManufacturerCerts=$($mfrCerts.Count) AdditionalCerts=$($addCerts.Count)"
+    } elseif ($addCerts.Count -ge 1) {
+        # IMPORTANT: this is the common case on modern Intel PTT / AMD fTPM. Old script said FAIL.
+        $issuers = ($addCerts | ForEach-Object { $_.Issuer }) -join ' ; '
+        Row 'E-0522' 'TPM has at least one EK cert (any bucket)' 'INFO' "ManufacturerCerts=0 but AdditionalCerts=$($addCerts.Count) - EK cert is present in the AdditionalCertificates bucket (common on modern Intel PTT / AMD fTPM). EAC should be able to build a chain from this. Issuers: $issuers"
     } else {
-        Row 'E-0522' 'TPM has at least one EK manufacturer cert' 'PASS' "count=$($ek.ManufacturerCertificates.Count)"
+        Row 'E-0522' 'TPM has at least one EK cert (any bucket)' 'FAIL' 'No EK cert in any bucket - E-0523 territory (EkCert missing). Try: Disable-TpmAutoProvisioning; Clear-Tpm; cold reboot; Enable-TpmAutoProvisioning; Initialize-Tpm; cold reboot.'
     }
 } else {
     Row 'E-0522' 'EK readable via Get-TpmEndorsementKeyInfo' 'WARN' 'call failed (needs admin and a provisioned TPM)'
@@ -427,11 +561,41 @@ Row 'E-0522' 'Not running under a VM' $(if ($vmSignals.Count -eq 0) {'PASS'} els
 Row '' 'HypervisorPresent flag (info only)' 'INFO' "value=$hyperv  (True on bare metal Win11 with VBS/HVCI; only matters if combined with VM manufacturer strings)"
 
 # System HTTP proxy (local inspection only - nothing sent outbound).
+# Read the registry directly; text output from `netsh winhttp` is localized and the old
+# "match 'Direct access'" check broke on non-English Windows (pt-BR, es-ES, de-DE, fr-FR...).
 try {
     $pxy = (netsh winhttp show proxy 2>&1) -join ' | '
-    Dump 'netsh winhttp proxy' $pxy
-    if ($pxy -match 'Direct access') { Row 'E-0522' 'WinHTTP proxy = Direct' 'PASS' '' }
-    else { Row 'E-0522' 'WinHTTP proxy = Direct' 'WARN' $pxy }
+    Dump 'netsh winhttp proxy (raw)' $pxy
+    $hasProxy = $false; $pxyDetail = '(none)'
+    try {
+        $wpKey = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections' -Name WinHttpSettings -ErrorAction Stop
+        $raw = $wpKey.WinHttpSettings
+        if ($raw -and $raw.Length -ge 8) {
+            # WinHttpSettings is a WINHTTP_PROXY_INFO-ish blob.
+            # DWORD at offset 4 is access_type: 0=default, 1=NO_PROXY, 3=NAMED_PROXY.
+            # If named-proxy, a proxy string length and the UTF-16 string follow.
+            $flag = [BitConverter]::ToUInt32($raw, 4)
+            switch ($flag) {
+                0 { $hasProxy = $false; $pxyDetail = 'direct (default)' }
+                1 { $hasProxy = $false; $pxyDetail = 'direct (explicit)' }
+                3 {
+                    $hasProxy = $true
+                    $pxyDetail = 'named proxy'
+                    if ($raw.Length -ge 12) {
+                        $proxyLen = [BitConverter]::ToUInt32($raw, 8)
+                        if ($proxyLen -gt 0 -and $raw.Length -ge (12 + $proxyLen * 2)) {
+                            try {
+                                $proxyStr = [System.Text.Encoding]::Unicode.GetString($raw, 12, $proxyLen * 2)
+                                $pxyDetail = "named proxy: $proxyStr"
+                            } catch {}
+                        }
+                    }
+                }
+                default { $hasProxy = $false; $pxyDetail = "flag=$flag (unknown)" }
+            }
+        }
+    } catch {}
+    Row 'E-0522' 'WinHTTP proxy = Direct' $(if (-not $hasProxy) {'PASS'} else {'WARN'}) "detected=$pxyDetail"
 } catch {}
 try {
     $ieProxy = Get-ItemProperty 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction Stop
