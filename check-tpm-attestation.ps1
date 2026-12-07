@@ -205,6 +205,89 @@ if ($placeholder.Count -gt 0) {
 }
 
 # ---------------------------------------------------------------------------
+# Section 1b - Windows' own attestation verdict (MeasuredBoot sidecar JSON)
+# ---------------------------------------------------------------------------
+# Windows writes a pre-attestation summary next to every MeasuredBoot .log file.
+# It is the SAME reconstruction/replay logic remote attestation servers run, so
+# if Windows itself says "Attestable", the local hardware passes. If it says
+# anything else, the client is broken before EAC's checks even start.
+Hdr "Windows own attestation verdict (MeasuredBoot sidecar)"
+Say 'Windows writes pre-attestation JSON next to each measured-boot .log with the same'
+Say 'reconstruction/replay logic remote attestation servers use. "Attestable" = this box'
+Say 'passes the Microsoft baseline; "NotAttestable" surfaces the exact field that failed.'
+
+$mbDir = 'C:\Windows\Logs\MeasuredBoot'
+$jsonFiles = @()
+if (Test-Path $mbDir) {
+    $jsonFiles = @(Get-ChildItem $mbDir -Filter '*.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+}
+if ($jsonFiles.Count -gt 0) {
+    $sidecar = $jsonFiles[0]
+    Dump 'Newest sidecar' ("{0}  ({1} bytes, {2:yyyy-MM-dd HH:mm:ss})" -f $sidecar.Name, $sidecar.Length, $sidecar.LastWriteTime)
+    try {
+        # The sidecars are UTF-16 LE JSON. ConvertFrom-Json needs the decoded string.
+        $raw  = [System.IO.File]::ReadAllText($sidecar.FullName, [System.Text.Encoding]::Unicode)
+        $json = $raw | ConvertFrom-Json
+        $health = [string]$json.HealthStatus
+        $hState = if ($health -eq 'Attestable') { 'PASS' } elseif (-not $health) { 'WARN' } else { 'FAIL' }
+        Row 'E-0512' 'Windows pre-attestation HealthStatus' $hState "HealthStatus='$health'"
+
+        # Required: all must be true; any mismatch = cannot attest at all
+        $reqFail = @($json.Required    | Where-Object { $_.Value -ne $_.DesiredValue })
+        $expFail = @($json.Expected    | Where-Object { $_.Value -ne $_.DesiredValue })
+        Row 'E-0512' 'Required fields all pass'  $(if ($reqFail.Count -eq 0) {'PASS'} else {'FAIL'}) "$($reqFail.Count) failure(s)"
+        Row 'E-0512' 'Expected (PcrsMatchTcgLog) passes' $(if ($expFail.Count -eq 0) {'PASS'} else {'FAIL'}) "$($expFail.Count) failure(s)"
+        foreach ($f in ($reqFail + $expFail)) {
+            Row 'E-0512' ("  sidecar: {0}" -f $f.Field) 'FAIL' "Value=$($f.Value) Desired=$($f.DesiredValue)"
+        }
+        # Informational cert availability - the most useful rows for E-0522 triage
+        foreach ($field in @('EkCertRsa2048IsAvailable','EkCertEccP256IsAvailable','EkCertEccP384IsAvailable',
+                             'WindowsAikCertRsa2048IsAvailable','WindowsAikCertEccP256IsAvailable','WindowsAikCertEccP384IsAvailable')) {
+            $f = $json.Informational | Where-Object { $_.Field -eq $field }
+            if ($f) {
+                $s = if ($f.Value -eq $true) {'PASS'} else {'INFO'}
+                Row '' ("  sidecar: {0}" -f $field) $s "$($f.Value)"
+            }
+        }
+        # SecureBootEnabled from TCG log is the gold-standard answer for E-0511
+        $sb = $json.Informational | Where-Object { $_.Field -eq 'SecureBootEnabled' }
+        if ($sb) {
+            $agree = ($sb.ValueFromComputer -eq $sb.ValueFromTcgLog)
+            $verif = $sb.TcgValueIsVerifiable
+            $s = if ($sb.ValueFromComputer -eq $true -and $agree -and $verif) {'PASS'} else {'FAIL'}
+            Row 'E-0511' 'sidecar: SecureBoot verified via TCG log' $s "Computer=$($sb.ValueFromComputer) TcgLog=$($sb.ValueFromTcgLog) Verifiable=$verif"
+        }
+    } catch {
+        Row 'E-0512' 'Sidecar JSON parseable' 'WARN' $_.Exception.Message
+    }
+} else {
+    Row 'E-0512' 'Newest sidecar present' 'WARN' "no *.json in $mbDir (Windows did not run pre-attestation this boot)"
+}
+
+# Event ID 1808: Microsoft 2023 Secure Boot certificate rotation. Windows Update
+# pushes new Windows UEFI CA 2023 / KEK 2023 / Boot Manager 2023 into the
+# system's Secure Boot db / KEK variables. After this fires, PCR[7] produces
+# a NEW digest; backend policies that pinned the old 2011-era CA may reject.
+try {
+    $ev1808 = @(Get-WinEvent -FilterHashtable @{LogName='System'; Id=1808; StartTime=(Get-Date).AddDays(-90)} -ErrorAction Stop)
+    if ($ev1808.Count -gt 0) {
+        $newest = $ev1808 | Sort-Object TimeCreated -Descending | Select-Object -First 1
+        $msg = ($newest.Message -replace '\s+',' ')
+        $hint = 'If attestation JUST started failing, the EAC backend trust list may not yet include the new 2023 CAs.'
+        $has2023 = $msg -match '2023'
+        if ($has2023) {
+            Row 'E-0511' 'Microsoft 2023 Secure Boot cert rotation applied' 'INFO' ("{0:yyyy-MM-dd HH:mm} - PCR[7] now extends 2023 CA. {1}" -f $newest.TimeCreated, $hint)
+        } else {
+            Row 'E-0511' 'Secure Boot variable updated recently' 'INFO' ("{0:yyyy-MM-dd HH:mm} - event 1808 fired; db/KEK/PK changed" -f $newest.TimeCreated)
+        }
+    } else {
+        Row '' 'Secure Boot variable update in last 90d' 'INFO' 'none'
+    }
+} catch {
+    # Event may not exist on all SKUs / very old Windows; silent
+}
+
+# ---------------------------------------------------------------------------
 # Section 2 - E-0511: Secure Boot verification
 # ---------------------------------------------------------------------------
 Hdr "E-0511 - TpmBootSecureBootUnverified  (TPM attestation failed: Unable to verify Secure boot)"
@@ -427,6 +510,30 @@ try {
     Dump 'LockoutCount'         $tpm.LockoutCount
     Dump 'LockoutMax'           $tpm.LockoutMax
     Dump 'LockoutHealTime'      $tpm.LockoutHealTime
+
+    # LockoutCount severity: dictionary-attack counter. At 0 = healthy; approaching
+    # LockoutMax, every EAC make/activate-credential attempt that needs owner auth
+    # can tip the TPM into a hard lockout -> TBS returns TPM_RC_LOCKOUT -> E-0521 or E-0531.
+    $lc  = [int]$tpm.LockoutCount
+    $lmx = [int]$tpm.LockoutMax
+    $lockoutHint = ''
+    if ($lmx -le 0) {
+        $lockoutState = 'WARN'
+        $lockoutHint  = "LockoutMax=$lmx (unreadable)"
+    } elseif ($lc -ge ($lmx - 3)) {
+        $lockoutState = 'FAIL'
+        $lockoutHint  = "$lc / $lmx - CRITICAL, 3 bad auths from hard lockout. Reset with (Get-WmiObject -Namespace root\cimv2\Security\MicrosoftTpm -Class Win32_Tpm).ResetAuthLockOut('')"
+    } elseif ($lc -ge ($lmx / 2)) {
+        $lockoutState = 'FAIL'
+        $lockoutHint  = "$lc / $lmx - over half the limit. Heal=$($tpm.LockoutHealTime). Reset recommended."
+    } elseif ($lc -ge 5) {
+        $lockoutState = 'WARN'
+        $lockoutHint  = "$lc / $lmx - something is incrementing the counter (EAC retries, bad owner auth). Heal=$($tpm.LockoutHealTime)."
+    } else {
+        $lockoutState = 'PASS'
+        $lockoutHint  = "$lc / $lmx (healthy)"
+    }
+    Row 'E-0521' 'LockoutCount is well below LockoutMax' $lockoutState $lockoutHint
 } catch {
     Row 'E-0521' 'Get-Tpm callable'  'WARN' "failed: $($_.Exception.Message)  (needs admin)"
 }
@@ -541,6 +648,66 @@ if ($ek) {
         Row 'E-0522' 'TPM has at least one EK cert (any bucket)' 'INFO' "ManufacturerCerts=0 but AdditionalCerts=$($addCerts.Count) - EK cert is present in the AdditionalCertificates bucket (common on modern Intel PTT / AMD fTPM). EAC should be able to build a chain from this. Issuers: $issuers"
     } else {
         Row 'E-0522' 'TPM has at least one EK cert (any bucket)' 'FAIL' 'No EK cert in any bucket - E-0523 territory (EkCert missing). Try: Disable-TpmAutoProvisioning; Clear-Tpm; cold reboot; Enable-TpmAutoProvisioning; Initialize-Tpm; cold reboot.'
+    }
+
+    # Chain-build test: if Windows itself cannot build an X.509 chain for the EK
+    # cert, EAC's server cannot either. This catches the "server does not trust
+    # this chip generation's intermediate" class of failure.
+    foreach ($row in $allEkCerts) {
+        $c = $row.Cert
+        try {
+            $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+            $chain.ChainPolicy.RevocationMode = 'NoCheck'   # local probe; we are not asking a CRL
+            $chain.ChainPolicy.VerificationFlags = 'NoFlag'
+            $built = $chain.Build($c)
+            $depth = $chain.ChainElements.Count
+            if ($built) {
+                Row 'E-0522' ("EK chain builds locally (thumb {0}...)" -f $c.Thumbprint.Substring(0,10)) 'PASS' "depth=$depth bucket=$($row.Bucket)"
+            } else {
+                $statusText = ($chain.ChainStatus | ForEach-Object { "$($_.Status)" }) -join ', '
+                # Not having the root in Windows' store is normal for TPM EKs - Windows
+                # does not ship TPM-vendor roots by default. Call it INFO not FAIL.
+                $sev = 'INFO'
+                if ($statusText -match 'NotTimeValid|Revoked|CtlNotTimeValid|CtlNotSignatureValid|NotSignatureValid') { $sev = 'FAIL' }
+                Row 'E-0522' ("EK chain builds locally (thumb {0}...)" -f $c.Thumbprint.Substring(0,10)) $sev "status=$statusText (Windows does not ship TPM vendor roots; EAC backend must trust the intermediate)"
+            }
+        } catch {
+            Row 'E-0522' 'EK chain build probe' 'WARN' $_.Exception.Message
+        }
+    }
+
+    # Issuer pattern detector - match the EK cert's issuer against known classes
+    # so users land on the right "this chip generation needs intermediate X" guidance.
+    # Patterns are in order of specificity; first match wins.
+    $issuerPatterns = @(
+        @{ Pattern = 'CNL_EPID';    Vendor = 'Intel PTT (Coffee Lake / Whiskey Lake / Comet Lake era, EPID-signed)'; Hint = 'Intel 8/9/10th gen desktop PTT. Older EPID signing path - EAC backend trust list may not cover it.' },
+        @{ Pattern = 'WHL_EPID';    Vendor = 'Intel PTT (Whiskey Lake, EPID-signed)';           Hint = 'Intel 8th gen mobile PTT. EPID signing path.' },
+        @{ Pattern = 'CML_EPID';    Vendor = 'Intel PTT (Comet Lake, EPID-signed)';             Hint = 'Intel 10th gen mobile PTT. EPID signing path.' },
+        @{ Pattern = 'KBL_EPID';    Vendor = 'Intel PTT (Kaby Lake, EPID-signed)';              Hint = 'Intel 7th gen desktop PTT. EPID signing path.' },
+        @{ Pattern = 'SKL_EPID';    Vendor = 'Intel PTT (Skylake, EPID-signed)';                Hint = 'Intel 6th gen PTT. Oldest EPID path; most likely to be missing from trust lists.' },
+        @{ Pattern = 'TGL';         Vendor = 'Intel PTT (Tiger Lake, modern RSA chain)';        Hint = 'Intel 11th gen mobile. Direct RSA chain to Intel TPM 2.0 Root CA.' },
+        @{ Pattern = 'ADL|RPL';     Vendor = 'Intel PTT (Alder Lake / Raptor Lake, modern RSA)';Hint = 'Intel 12/13/14th gen. Direct RSA chain to Intel TPM 2.0 Root CA.' },
+        @{ Pattern = 'MTL|ARL';     Vendor = 'Intel PTT (Meteor Lake / Arrow Lake)';            Hint = 'Intel Core Ultra. Newest PTT.' },
+        @{ Pattern = 'ODCA.*CSME.*PTT'; Vendor = 'Intel PTT (ODCA-signed, modern non-EPID path)';    Hint = 'Intel On-Die Certificate Authority. Modern PTT root used on recent Intel CSME. Direct RSA chain, no EPID. If EAC still rejects, the ODCA root is missing from the backend trust list.' },
+        @{ Pattern = 'intel\.com';  Vendor = 'Intel PTT (other)';                               Hint = 'Intel PTT; chain depends on generation.' },
+        @{ Pattern = 'AMD';         Vendor = 'AMD fTPM';                                        Hint = 'AMD firmware TPM. Chain is AMD -> AMD fTPM intermediate.' },
+        @{ Pattern = 'Infineon';    Vendor = 'Infineon SLB 9670 / 9672 (discrete)';             Hint = 'Discrete Infineon TPM. Chain to Infineon Root CA.' },
+        @{ Pattern = 'Nuvoton';     Vendor = 'Nuvoton NPCT6xx (discrete)';                      Hint = 'Discrete Nuvoton TPM. Chain to Nuvoton Root CA.' },
+        @{ Pattern = 'STMicro';     Vendor = 'STMicroelectronics ST33 (discrete)';              Hint = 'Discrete ST TPM. Chain to ST Root CA.' },
+        @{ Pattern = 'Microsoft';   Vendor = 'Microsoft (virtual TPM?)';                        Hint = 'Microsoft-issued EK - likely a Hyper-V vTPM. EAC rejects virtual TPMs.' }
+    )
+    foreach ($row in $allEkCerts) {
+        $c = $row.Cert
+        $matched = $null
+        foreach ($p in $issuerPatterns) {
+            if ($c.Issuer -match $p.Pattern) { $matched = $p; break }
+        }
+        if ($matched) {
+            $sev = if ($matched.Vendor -match 'virtual') { 'FAIL' } elseif ($matched.Vendor -match 'EPID-signed') { 'WARN' } else { 'INFO' }
+            Row 'E-0522' ("EK issuer class (thumb {0}...)" -f $c.Thumbprint.Substring(0,10)) $sev "$($matched.Vendor). $($matched.Hint)"
+        } else {
+            Row 'E-0522' ("EK issuer class (thumb {0}...)" -f $c.Thumbprint.Substring(0,10)) 'INFO' "Unknown issuer: $($c.Issuer) (add to detector)"
+        }
     }
 } else {
     Row 'E-0522' 'EK readable via Get-TpmEndorsementKeyInfo' 'WARN' 'call failed (needs admin and a provisioned TPM)'
